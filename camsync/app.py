@@ -14,7 +14,6 @@ import subprocess
 import sys
 import threading
 
-import cv2
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -34,6 +33,8 @@ class App(Gtk.Window):
         self.proc = None
         self.tool_buttons = []
         self.motor_busy = False
+        self.motor_link = None  # Motors connection held by a running bend test
+        self.motor_stop = threading.Event()
         self.connect("delete-event", self.on_close)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
@@ -125,6 +126,19 @@ class App(Gtk.Window):
                 b.connect("clicked", lambda _b, i=i, sg=sign: self.motor_jog(i, sg))
                 jog.attach(b, col, i + 1, 1, 1)
         left.pack_start(jog, False, False, 0)
+        row = Gtk.Box(spacing=6)
+        row.pack_start(Gtk.Label(label="Bend test", xalign=0), False, False, 0)
+        self.test_amount = Gtk.SpinButton.new_with_range(5, 180, 5)
+        self.test_amount.set_value(45)
+        self.test_amount.set_tooltip_text("Motor degrees for each bend")
+        row.pack_start(self.test_amount, False, False, 0)
+        row.pack_start(Gtk.Label(label="deg"), False, False, 0)
+        b = Gtk.Button(label="Run bend test")
+        b.set_tooltip_text("Bend in 6 directions 60 deg apart (3 s hold), back home (2 s) after each; "
+                           "Release stops it")
+        b.connect("clicked", lambda _b: self.motor_command(("test", self.test_amount.get_value())))
+        row.pack_start(b, True, True, 0)
+        left.pack_start(row, False, False, 0)
 
         self.heading(left, "Checks")
         self.tool_button(left, "Preflight check (about 35 s)",
@@ -259,10 +273,15 @@ class App(Gtk.Window):
 
     def motor_command(self, keys):
         """Send keys (None = go home, ("jog", motor, degrees) = turn one motor) to the
-        ESP32 in a thread, then show its position. Clicks while busy are ignored."""
+        ESP32 in a thread, then show its position. ("test", amount) runs the bend test.
+        Clicks while busy are ignored, except Release, which stops a running test."""
         if self.motor_busy:
+            if keys == "x" and self.motor_link is not None:
+                self.motor_stop.set()
+                self.motor_link.ser.write(b"x")
             return
         self.motor_busy = True
+        self.motor_stop.clear()
         self.motor_status.set_text("Motors: working...")
 
         def work():
@@ -270,7 +289,11 @@ class App(Gtk.Window):
             try:
                 m = Motors()
                 try:
-                    if keys is None:
+                    if keys is not None and keys[0] == "test":
+                        self.motor_link = m
+                        self.bend_test(m, keys[1])
+                        self.motor_link = None
+                    elif keys is None:
                         m.goto(0, 0, 0)
                     elif keys[0] == "jog":
                         _, i, deg = keys
@@ -291,9 +314,26 @@ class App(Gtk.Window):
                         if home else "Motors: home not set")
             except (Exception, SystemExit) as e:
                 text = f"Motors: {e}"
+            if self.motor_stop.is_set():
+                text = "Bend test stopped (motors released). " + text
+            self.motor_link = None
             GLib.idle_add(self.motor_status.set_text, text)
             self.motor_busy = False
         threading.Thread(target=work, daemon=True).start()
+
+    def bend_test(self, m, amount):
+        """Bend toward 0, 60, ... 300 deg by `amount`, holding 3 s, then home for 2 s."""
+        pos, home = m.position()
+        if not home:
+            raise RuntimeError("set home first")
+        for n, d in enumerate(range(0, 360, 60), 1):
+            for label, move, hold in (("bend", lambda: m.bend(d, amount), 3), ("home", lambda: m.goto(0, 0, 0), 2)):
+                if self.motor_stop.is_set():
+                    return
+                GLib.idle_add(self.motor_status.set_text, f"Bend test: dir {d} {label} ({n}/6)")
+                move()
+                if self.motor_stop.wait(hold):
+                    return
 
     # ---- running tools -----------------------------------------------------------
     def soak_args(self):
@@ -372,6 +412,7 @@ class App(Gtk.Window):
             return
         b = cfg["board"]
         needed = b["squares_x"] * b["squares_y"] // 2
+        import cv2
         available = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, b["dictionary"])).bytesList.shape[0]
         if needed > available:
             self.log(f"board not saved: {b['squares_x']} x {b['squares_y']} needs {needed} markers but "
